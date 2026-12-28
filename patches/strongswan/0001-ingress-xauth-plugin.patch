@@ -1,0 +1,407 @@
+--- a/configure.ac
++++ b/configure.ac
+@@ -218,6 +218,7 @@
+ ARG_ENABL_SET([xauth-eap],      [enable XAuth backend using EAP methods to verify passwords.])
+ ARG_ENABL_SET([xauth-pam],      [enable XAuth backend using PAM to verify passwords.])
+ ARG_ENABL_SET([xauth-noauth],   [enable XAuth pseudo-backend that does not actually verify or even request any credentials.])
++ARG_ENABL_SET([ingress-xauth],  [enable client-side XAuth answers asked on stdin per request (Ingress).])
+ # kernel interfaces / sockets
+ ARG_DISBL_SET([kernel-netlink], [disable the netlink kernel interface.])
+ ARG_ENABL_SET([kernel-pfkey],   [enable the PF_KEY kernel interface.])
+@@ -1559,6 +1560,7 @@
+ ADD_PLUGIN([xauth-eap],            [c charon])
+ ADD_PLUGIN([xauth-pam],            [c charon])
+ ADD_PLUGIN([xauth-noauth],         [c charon])
++ADD_PLUGIN([ingress-xauth],        [c charon])
+ ADD_PLUGIN([tnc-pdp],              [c charon])
+ ADD_PLUGIN([tnc-imc],              [t charon])
+ ADD_PLUGIN([tnc-imv],              [t charon])
+@@ -1711,6 +1713,7 @@
+ AM_CONDITIONAL(USE_XAUTH_EAP, test x$xauth_eap = xtrue)
+ AM_CONDITIONAL(USE_XAUTH_PAM, test x$xauth_pam = xtrue)
+ AM_CONDITIONAL(USE_XAUTH_NOAUTH, test x$xauth_noauth = xtrue)
++AM_CONDITIONAL(USE_INGRESS_XAUTH, test x$ingress_xauth = xtrue)
+ AM_CONDITIONAL(USE_TNC_PDP, test x$tnc_pdp = xtrue)
+ AM_CONDITIONAL(USE_TNC_IMC, test x$tnc_imc = xtrue)
+ AM_CONDITIONAL(USE_TNC_IMV, test x$tnc_imv = xtrue)
+@@ -1996,6 +1999,7 @@
+ 	src/libcharon/plugins/xauth_eap/Makefile
+ 	src/libcharon/plugins/xauth_pam/Makefile
+ 	src/libcharon/plugins/xauth_noauth/Makefile
++	src/libcharon/plugins/ingress_xauth/Makefile
+ 	src/libcharon/plugins/tnc_pdp/Makefile
+ 	src/libcharon/plugins/save_keys/Makefile
+ 	src/libcharon/plugins/socket_default/Makefile
+--- a/src/libcharon/Makefile.am
++++ b/src/libcharon/Makefile.am
+@@ -663,6 +663,13 @@
+ endif
+ endif
+ 
++if USE_INGRESS_XAUTH
++  SUBDIRS += plugins/ingress_xauth
++if MONOLITHIC
++  libcharon_la_LIBADD += plugins/ingress_xauth/libstrongswan-ingress-xauth.la
++endif
++endif
++
+ if USE_RESOLVE
+   SUBDIRS += plugins/resolve
+ if MONOLITHIC
+--- /dev/null
++++ b/src/libcharon/plugins/ingress_xauth/Makefile.am
+@@ -0,0 +1,17 @@
++AM_CPPFLAGS = \
++	-I$(top_srcdir)/src/libstrongswan \
++	-I$(top_srcdir)/src/libcharon
++
++AM_CFLAGS = \
++	$(PLUGIN_CFLAGS)
++
++if MONOLITHIC
++noinst_LTLIBRARIES = libstrongswan-ingress-xauth.la
++else
++plugin_LTLIBRARIES = libstrongswan-ingress-xauth.la
++endif
++
++libstrongswan_ingress_xauth_la_SOURCES = \
++	ingress_xauth_plugin.h ingress_xauth_plugin.c
++
++libstrongswan_ingress_xauth_la_LDFLAGS = -module -avoid-version
+--- /dev/null
++++ b/src/libcharon/plugins/ingress_xauth/ingress_xauth_plugin.h
+@@ -0,0 +1,45 @@
++/*
++ * Copyright (C) 2026 Ingress contributors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation; either version 2 of the License, or (at your
++ * option) any later version.  See <http://www.fsf.org/copyleft/gpl.txt>.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++ * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * for more details.
++ */
++
++/**
++ * @defgroup ingress_xauth ingress_xauth
++ * @ingroup cplugins
++ *
++ * @defgroup ingress_xauth_plugin ingress_xauth_plugin
++ * @{ @ingroup ingress_xauth
++ */
++
++#ifndef INGRESS_XAUTH_PLUGIN_H_
++#define INGRESS_XAUTH_PLUGIN_H_
++
++#include <plugins/plugin.h>
++
++typedef struct ingress_xauth_plugin_t ingress_xauth_plugin_t;
++
++/**
++ * Answers each client-side XAuth request (password, then e.g. a one-time
++ * token code) from a line read on stdin, after printing a prompt without a
++ * trailing newline on stderr. Nothing is cached: every request from the
++ * gateway is a new question, and requests beyond max_rounds are not answered
++ * at all, so stored credentials are never sent again automatically.
++ */
++struct ingress_xauth_plugin_t {
++
++	/**
++	 * implements plugin interface
++	 */
++	plugin_t plugin;
++};
++
++#endif /** INGRESS_XAUTH_PLUGIN_H_ @}*/
+--- /dev/null
++++ b/src/libcharon/plugins/ingress_xauth/ingress_xauth_plugin.c
+@@ -0,0 +1,286 @@
++/*
++ * Copyright (C) 2026 Ingress contributors
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation; either version 2 of the License, or (at your
++ * option) any later version.  See <http://www.fsf.org/copyleft/gpl.txt>.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
++ * or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * for more details.
++ */
++
++#include "ingress_xauth_plugin.h"
++
++#include <stdio.h>
++#include <string.h>
++#include <termios.h>
++#include <unistd.h>
++
++#include <daemon.h>
++#include <threading/mutex.h>
++
++/** Longest answer accepted (password or code), including the newline */
++#define ANSWER_MAX 512
++
++typedef struct private_ingress_xauth_plugin_t private_ingress_xauth_plugin_t;
++
++struct private_ingress_xauth_plugin_t {
++
++	/** public interface */
++	ingress_xauth_plugin_t public;
++
++	/** credential set handing out the answers */
++	credential_set_t creds;
++
++	/** serializes prompts: one question on stdin/stderr at a time */
++	mutex_t *mutex;
++
++	/** XAuth requests seen so far for the IKE_SA in sa_id */
++	u_int round;
++
++	/** unique ID of the IKE_SA the rounds are counted for (0: none yet) */
++	uint32_t sa_id;
++
++	/** requests beyond this one are not answered */
++	u_int max_rounds;
++};
++
++/**
++ * Enumerator asking exactly one question: credential_manager_t.get_shared()
++ * creates one enumerator per XAuth attribute it has to fill, so one
++ * enumerator == one request from the gateway.
++ */
++typedef struct {
++
++	/** implements enumerator_t */
++	enumerator_t public;
++
++	/** plugin */
++	private_ingress_xauth_plugin_t *plugin;
++
++	/** SHARED_EAP (XAuth password attribute) or SHARED_PIN (next PIN) */
++	shared_key_type_t type;
++
++	/** question already asked */
++	bool done;
++
++	/** key handed out last */
++	shared_key_t *current;
++
++} prompt_enumerator_t;
++
++/**
++ * Read one line from stdin, with echo off if it is a terminal. Returns FALSE
++ * on EOF or an empty answer.
++ */
++static bool read_answer(char *buf, size_t len)
++{
++	struct termios saved, quiet;
++	bool tty, restore = FALSE, ok;
++
++	tty = isatty(STDIN_FILENO);
++	if (tty && tcgetattr(STDIN_FILENO, &saved) == 0)
++	{
++		quiet = saved;
++		quiet.c_lflag &= ~ECHO;
++		restore = tcsetattr(STDIN_FILENO, TCSANOW, &quiet) == 0;
++	}
++	ok = fgets(buf, len, stdin) != NULL;
++	if (restore)
++	{
++		tcsetattr(STDIN_FILENO, TCSANOW, &saved);
++		fputc('\n', stderr);
++	}
++	if (!ok)
++	{
++		return FALSE;
++	}
++	buf[strcspn(buf, "\r\n")] = '\0';
++	return buf[0] != '\0';
++}
++
++METHOD(enumerator_t, prompt_enumerate, bool,
++	prompt_enumerator_t *this, va_list args)
++{
++	private_ingress_xauth_plugin_t *plugin = this->plugin;
++	id_match_t *match_me, *match_other;
++	shared_key_t **out;
++	char buf[ANSWER_MAX];
++	ike_sa_t *ike_sa;
++	uint32_t sa_id;
++	u_int round;
++	bool ok;
++
++	VA_ARGS_VGET(args, out, match_me, match_other);
++
++	if (this->done)
++	{
++		return FALSE;
++	}
++	this->done = TRUE;
++
++	ike_sa = charon->bus->get_sa(charon->bus);
++	sa_id = ike_sa ? ike_sa->get_unique_id(ike_sa) : 0;
++
++	plugin->mutex->lock(plugin->mutex);
++	if (sa_id != plugin->sa_id)
++	{	/* a new IKE_SA (e.g. reauthentication) starts counting again */
++		plugin->sa_id = sa_id;
++		plugin->round = 0;
++	}
++	round = ++plugin->round;
++	if (round > plugin->max_rounds)
++	{
++		plugin->mutex->unlock(plugin->mutex);
++		DBG1(DBG_IKE, "ingress-xauth: gateway asked again (request %u, "
++			 "limit %u), not answering", round, plugin->max_rounds);
++		return FALSE;
++	}
++	if (this->type == SHARED_PIN)
++	{
++		fprintf(stderr, "XAuth PIN (round %u): ", round);
++	}
++	else if (round == 1)
++	{
++		fprintf(stderr, "XAuth password: ");
++	}
++	else
++	{
++		fprintf(stderr, "XAuth code (round %u): ", round);
++	}
++	fflush(stderr);
++	ok = read_answer(buf, sizeof(buf));
++	plugin->mutex->unlock(plugin->mutex);
++
++	if (!ok)
++	{
++		memwipe(buf, sizeof(buf));
++		DBG1(DBG_IKE, "ingress-xauth: no answer for XAuth request %u", round);
++		return FALSE;
++	}
++	DESTROY_IF(this->current);
++	this->current = shared_key_create(this->type,
++									  chunk_clone(chunk_from_str(buf)));
++	memwipe(buf, sizeof(buf));
++
++	if (match_me)
++	{
++		*match_me = ID_MATCH_PERFECT;
++	}
++	if (match_other)
++	{
++		*match_other = ID_MATCH_PERFECT;
++	}
++	*out = this->current;
++	return TRUE;
++}
++
++METHOD(enumerator_t, prompt_destroy, void,
++	prompt_enumerator_t *this)
++{
++	DESTROY_IF(this->current);
++	free(this);
++}
++
++/**
++ * The credential manager calls the set with a pointer to the creds member,
++ * not to the plugin.
++ */
++static enumerator_t *create_shared_enumerator(credential_set_t *set,
++							shared_key_type_t type, identification_t *me,
++							identification_t *other)
++{
++	private_ingress_xauth_plugin_t *this;
++	prompt_enumerator_t *enumerator;
++
++	this = (private_ingress_xauth_plugin_t*)((char*)set -
++						offsetof(private_ingress_xauth_plugin_t, creds));
++	if (type != SHARED_EAP && type != SHARED_PIN)
++	{
++		return NULL;
++	}
++	INIT(enumerator,
++		.public = {
++			.enumerate = enumerator_enumerate_default,
++			.venumerate = _prompt_enumerate,
++			.destroy = _prompt_destroy,
++		},
++		.plugin = this,
++		.type = type,
++	);
++	return &enumerator->public;
++}
++
++METHOD(plugin_t, get_name, char*,
++	private_ingress_xauth_plugin_t *this)
++{
++	return "ingress-xauth";
++}
++
++/**
++ * Add or remove the credential set
++ */
++static bool plugin_cb(private_ingress_xauth_plugin_t *this,
++					  plugin_feature_t *feature, bool reg, void *cb_data)
++{
++	if (reg)
++	{
++		lib->credmgr->add_set(lib->credmgr, &this->creds);
++	}
++	else
++	{
++		lib->credmgr->remove_set(lib->credmgr, &this->creds);
++	}
++	return TRUE;
++}
++
++METHOD(plugin_t, get_features, int,
++	private_ingress_xauth_plugin_t *this, plugin_feature_t *features[])
++{
++	static plugin_feature_t f[] = {
++		PLUGIN_CALLBACK((plugin_feature_callback_t)plugin_cb, NULL),
++			PLUGIN_PROVIDE(CUSTOM, "ingress-xauth"),
++	};
++	*features = f;
++	return countof(f);
++}
++
++METHOD(plugin_t, destroy, void,
++	private_ingress_xauth_plugin_t *this)
++{
++	this->mutex->destroy(this->mutex);
++	free(this);
++}
++
++/*
++ * see header file
++ */
++PLUGIN_DEFINE(ingress_xauth)
++{
++	private_ingress_xauth_plugin_t *this;
++
++	INIT(this,
++		.public = {
++			.plugin = {
++				.get_name = _get_name,
++				.get_features = _get_features,
++				.destroy = _destroy,
++			},
++		},
++		.creds = {
++			.create_shared_enumerator = create_shared_enumerator,
++			.create_private_enumerator = (void*)return_null,
++			.create_cert_enumerator = (void*)return_null,
++			.create_cdp_enumerator = (void*)return_null,
++			.cache_cert = (void*)nop,
++		},
++		.mutex = mutex_create(MUTEX_TYPE_DEFAULT),
++		.max_rounds = lib->settings->get_int(lib->settings,
++							"%s.plugins.ingress-xauth.max_rounds", 2, lib->ns),
++	);
++
++	return &this->public.plugin;
++}

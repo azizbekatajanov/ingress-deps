@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build tools
-        run: brew install automake autoconf libtool pkg-config
+        run: brew install automake autoconf libtool pkg-config gettext
       - name: Build
         run: ./scripts/build-macos.sh ${{ matrix.arch }}
       - name: Smoke test
@@ -30,11 +30,15 @@ jobs:
           set -e
           goarch=$([ "${{ matrix.arch }}" = arm64 ] && echo arm64 || echo amd64)
           run=""; [ "${{ matrix.arch }}" = x86_64 ] && run="arch -x86_64"
-          for t in openconnect openfortivpn sstpc; do
+          # charon/swanctl abort without a config; Ingress always passes one.
+          printf 'charon {\n}\n' > smoke-strongswan.conf
+          export STRONGSWAN_CONF=$PWD/smoke-strongswan.conf
+          for t in openconnect openfortivpn sstpc charon; do
             mkdir -p "smoke/$t" && tar -C "smoke/$t" -xzf dist/$t-*-darwin-$goarch.tar.gz
             $run "smoke/$t/bin/$t" --version
           done
           $run ./tests/sstpc-init.sh smoke/sstpc/bin/sstpc
+          $run smoke/charon/bin/swanctl --version
       - uses: actions/upload-artifact@v4
         with:
           name: dist-darwin-${{ matrix.arch }}

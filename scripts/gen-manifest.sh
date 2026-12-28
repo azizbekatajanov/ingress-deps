@@ -5,11 +5,12 @@
 . "$(dirname "$0")/lib.sh"
 dir=${1:-$DIST}
 tag=r$INGRESS_REV
-for tool in openfortivpn openconnect sstpc; do
+for tool in openfortivpn openconnect sstpc charon; do
   case $tool in
     openfortivpn) ver=$(ofv_version) ;;
     openconnect)  ver=$(oc_version) ;;
     sstpc)        ver=$(sstpc_version) ;;
+    charon)       ver=$(charon_version) ;;
   esac
   printf '\t"%s": {\n' "$tool"
   for plat in darwin-arm64 darwin-amd64 linux-amd64; do

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # build-macos.sh ARCH   (ARCH: arm64 | x86_64)
 #
-# Builds openconnect (with our patches) and openfortivpn for macOS against a
-# static OpenSSL, and packs both into dist/. x86_64 is cross-compiled when
+# Builds openconnect (with our patches), openfortivpn, sstpc and strongSwan's
+# charon (with our ingress-xauth plugin) for macOS against a static OpenSSL,
+# and packs each into dist/. x86_64 is cross-compiled when
 # run on Apple Silicon (no Intel runner needed). Only system libraries
 # (libxml2, zlib, libiconv, frameworks) are linked dynamically — nothing from
 # Homebrew.
@@ -103,6 +104,37 @@ apply_patches "$SST" "$ROOT/patches/sstp-client"
   make -j"$JOBS" >/dev/null
 )
 
+# --- strongSwan (charon + swanctl, monolithic, static) -------------------------
+# Our patch adds a configure option, so configure is regenerated: autoreconf
+# needs gettext's m4 (AC_LIB_PREFIX), and autoconf >= 2.72 would pick C23,
+# in which the gperf 3.0 output of the macOS SDK doesn't compile.
+log "strongSwan $STRONGSWAN_VERSION ($arch)"
+tar -C "$WORK" -xjf "$(fetch "$STRONGSWAN_URL" "$STRONGSWAN_SHA256" "strongswan-$STRONGSWAN_VERSION.tar.bz2")"
+SS=$WORK/strongswan-$STRONGSWAN_VERSION
+apply_patches "$SS" "$ROOT/patches/strongswan"
+gettext_m4=$(brew --prefix gettext 2>/dev/null)/share/gettext/m4
+[ -f "$gettext_m4/lib-prefix.m4" ] || die "gettext m4 macros not found (brew install gettext)"
+(
+  cd "$SS"
+  ACLOCAL_PATH=$gettext_m4 autoreconf -fi > autoreconf.out 2>&1 || { tail -20 autoreconf.out >&2; die "autoreconf failed"; }
+  # IKEv1 is what FortiGate dial-up speaks; off by default since 6.1.
+  # kernel-pfkey/pfroute + osx-attr: the macOS kernel and DNS. ingress-xauth
+  # answers each XAuth request (password, then a token code) on stdin.
+  # swanctl and vici are on by default, stroke is off; pki/scripts unused.
+  CPPFLAGS="-I$DEPS/include" LDFLAGS="-L$DEPS/lib" \
+  ./configure ac_cv_prog_cc_c23=no --host="$host" \
+    --prefix=/opt/ingress-strongswan --sysconfdir=/opt/ingress-strongswan/etc \
+    --enable-monolithic --enable-static --disable-shared \
+    --enable-ikev1 --disable-gmp --enable-openssl --disable-rc2 \
+    --disable-kernel-netlink --enable-kernel-pfkey --enable-kernel-pfroute \
+    --enable-osx-attr --enable-xauth-generic --enable-ingress-xauth \
+    --enable-socket-default --disable-pki --disable-scripts > configure.out
+  grep -q '^libcharon:.*ingress-xauth' configure.out || die "ingress-xauth plugin not enabled"
+  grep -q '^libcharon:.*kernel-pfkey' configure.out || die "kernel-pfkey plugin not enabled"
+  make -j"$JOBS" >/dev/null
+  make install DESTDIR="$WORK/strongswan-root" >/dev/null
+)
+
 # --- checks + package --------------------------------------------------------
 TLS_SOURCE="OpenSSL $OPENSSL_VERSION (static)  $OPENSSL_URL  sha256:$OPENSSL_SHA256"
 check_binary() {
@@ -141,7 +173,15 @@ cp "$SST/src/sstpc" "$SSS/bin/sstpc"
 cp "$SST/COPYING" "$SSS/LICENSES/sstp-client-GPL-2.0.txt"
 cp "$WORK/libevent-$LIBEVENT_VERSION-stable/LICENSE" "$SSS/LICENSES/libevent-BSD-3-Clause.txt"
 
-for b in "$OCS/bin/openconnect" "$OFS/bin/openfortivpn" "$SSS/bin/sstpc"; do
+CHS=$WORK/stage-charon
+stage_common "$CHS" charon
+SSR=$WORK/strongswan-root/opt/ingress-strongswan
+cp "$SSR/libexec/ipsec/charon" "$CHS/bin/charon"
+cp "$SSR/sbin/swanctl" "$CHS/bin/swanctl"
+cp "$SS/COPYING" "$CHS/LICENSES/strongSwan-GPL-2.0.txt"
+
+for b in "$OCS/bin/openconnect" "$OFS/bin/openfortivpn" "$SSS/bin/sstpc" \
+         "$CHS/bin/charon" "$CHS/bin/swanctl"; do
   strip -x "$b"
   codesign --force --sign - "$b"   # ad-hoc: required to run on Apple Silicon
   check_binary "$b"
@@ -150,3 +190,4 @@ done
 "$ROOT/scripts/package.sh" openconnect "$(oc_version)" darwin "$goarch" "$OCS"
 "$ROOT/scripts/package.sh" openfortivpn "$(ofv_version)" darwin "$goarch" "$OFS"
 "$ROOT/scripts/package.sh" sstpc "$(sstpc_version)" darwin "$goarch" "$SSS"
+"$ROOT/scripts/package.sh" charon "$(charon_version)" darwin "$goarch" "$CHS"

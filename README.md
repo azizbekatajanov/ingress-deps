@@ -7,6 +7,7 @@ Reproducible builds of the VPN clients that [Ingress](https://github.com/azizbek
 | [openconnect](https://www.infradead.org/openconnect/) | 9.21 + [`patches/openconnect`](patches/openconnect) | GlobalProtect |
 | [openfortivpn](https://github.com/adrienverge/openfortivpn) | 1.20.5 (1.21+ is broken on macOS Sonoma+, [#1165](https://github.com/adrienverge/openfortivpn/issues/1165)) | Fortinet SSL-VPN |
 | [sstp-client](https://gitlab.com/sstp-project/sstp-client) (`sstpc`) | 1.0.20 + [`patches/sstp-client`](patches/sstp-client) | Microsoft SSTP |
+| [strongSwan](https://www.strongswan.org/) (`charon`, `swanctl`) | 6.2.0 + [`patches/strongswan`](patches/strongswan) | FortiGate IPsec (IKEv1 Aggressive, PSK + XAuth); macOS only so far |
 
 Targets: macOS arm64 and x86_64 (12.0+), Linux amd64 (fully static, musl).
 
@@ -21,6 +22,12 @@ Every input is pinned by version and sha256 in [`versions.env`](versions.env).
 
 - `sstp-client/0001-Read-the-password-from-stdin-with-password.patch`: without the pppd plugin (which isn't built: macOS has no pppd headers) sstpc takes the password only as `--password <pw>`, visible to every local user in the process list. `--password -` reads it from stdin instead.
 - `sstp-client/0002-Don-t-overflow-the-pppd-argument-vector.patch`: the pppd command line was built in a fixed 20-entry array without a bounds check, so about a dozen pppd options overflowed it.
+- `strongswan/0001-ingress-xauth-plugin.patch`: adds the `ingress-xauth` charon plugin (`--enable-ingress-xauth`). FortiGate with FortiToken asks XAuth twice: password, then the token code (with the message "FortiToken Code"). Stock strongSwan answers every request from one stored secret, so the code request gets the password again, which counts as a failed login. The plugin is a credential set that answers each request with a line read on stdin, after printing `XAuth password: ` (first request) or `XAuth code (round N): ` on stderr without a newline. Nothing is cached, rounds are counted per IKE_SA, and requests past `charon.plugins.ingress-xauth.max_rounds` (default 2) get no answer at all. strongSwan has no upstream equivalent, so this stays a patch.
+- `strongswan/0002-xauth-generic-token-code.patch`: in the code round FortiGate sends no password attribute, and stock `xauth-generic` skips everything but user name, password and next PIN, so it replied with the user name alone and the code was never asked for. The patch answers `XAUTH_PASSCODE` and `XAUTH_ANSWER` like `XAUTH_NEXT_PIN` (a `SHARED_PIN`, which `ingress-xauth` prompts for as `XAuth PIN (round N): `), with the attribute type the gateway asked for, and logs each request's attribute types (never values).
+
+  The compiled-in config path (`/opt/ingress-strongswan/etc/strongswan.conf`) doesn't exist on users' machines, and charon and swanctl abort without a config: **always set `STRONGSWAN_CONF`** (Ingress writes one per connection) and pass `swanctl --file`.
+
+  IKEv1 is deprecated upstream (off by default since 6.1, built here with `--enable-ikev1`) and planned for removal. **Before bumping `STRONGSWAN_*`:** check the release still has IKEv1.
 
 ## Artifacts
 
@@ -28,6 +35,7 @@ Each release `rN` (N = `INGRESS_REV`) carries `TOOL-VERSION-ingress.N-OS-ARCH.ta
 
 ```
 bin/<tool>
+bin/swanctl              (charon only)
 libexec/vpnc-script      (openconnect only; pinned vpnc-scripts commit)
 libexec/hipreport.sh     (openconnect only)
 LICENSES/                (licenses of everything inside)
@@ -45,7 +53,7 @@ On macOS only system libraries are linked dynamically (libxml2, zlib, libiconv).
 ./scripts/gen-manifest.sh             # manifest entries for Ingress
 ```
 
-macOS needs Xcode command line tools and `automake autoconf libtool pkg-config` (openfortivpn has no release tarball with `configure`).
+macOS needs Xcode command line tools and `automake autoconf libtool pkg-config gettext` (openfortivpn has no release tarball with `configure`; strongSwan's is regenerated because our patch adds an option, and its `configure.ac` needs gettext's m4 macros).
 
 ## Tests
 
