@@ -1,0 +1,60 @@
+isakmp_vendor: optional FortiClient vendor ID set for IKEv1
+
+A FortiGate dial-up gateway can be configured to expect its own client, and
+its logs tell FortiClient apart from other clients by the Vendor ID payloads
+in the first Aggressive Mode packet. strongSwan sends its own set, which is
+visibly different. When charon.fortinet_vid is enabled, the initiator sends
+exactly the vendor ID list a real FortiClient sends, in the same order, and
+nothing else; off (the default) nothing changes. The list still advertises
+XAuth, DPD and NAT-T, so feature negotiation is unaffected, and what we
+detect still comes from the peer's reply, not from what we send. Ingress
+turns this on per profile; it is off unless asked.
+
+--- a/src/libcharon/sa/ikev1/tasks/isakmp_vendor.c
++++ b/src/libcharon/sa/ikev1/tasks/isakmp_vendor.c
+@@ -279,7 +279,45 @@
+ 	bool strongswan, cisco_unity, fragmentation;
+ 	ike_cfg_t *ike_cfg;
+ 	int i;
++
++	/* When ingress asks for it (charon.fortinet_vid), send exactly the
++	 * Aggressive Mode vendor ID set a real FortiClient sends, in order, and
++	 * nothing else. A FortiGate dial-up config may be keyed to its own
++	 * client; this lets our connection present the same list instead of
++	 * strongSwan's. Only as initiator (dial-up is always initiator). The
++	 * list still advertises XAuth, DPD and NAT-T, so those negotiate as
++	 * before; what we detect comes from the peer's reply, not from this. */
++	if (this->initiator && lib->settings->get_bool(lib->settings,
++									"%s.fortinet_vid", FALSE, lib->ns))
++	{
++		static const struct { int len; char *id; } forti_vids[] = {
++		{ 16, "\x4a\x13\x1c\x81\x07\x03\x58\x45\x5c\x57\x28\xf2\x0e\x95\x45\x2f" },
++		{ 16, "\x8f\x8d\x83\x82\x6d\x24\x6b\x6f\xc7\xa8\xa6\xa4\x28\xc1\x1d\xe8" },
++		{ 16, "\x43\x9b\x59\xf8\xba\x67\x6c\x4c\x77\x37\xae\x22\xea\xb8\xf5\x82" },
++		{ 16, "\x4d\x1e\x0e\x13\x6d\xea\xfa\x34\xc4\xf3\xea\x9f\x02\xec\x72\x85" },
++		{ 16, "\x80\xd0\xbb\x3d\xef\x54\x56\x5e\xe8\x46\x45\xd4\xc8\x5c\xe3\xee" },
++		{ 16, "\x7d\x94\x19\xa6\x53\x10\xca\x6f\x2c\x17\x9d\x92\x15\x52\x9d\x56" },
++		{ 16, "\xcd\x60\x46\x43\x35\xdf\x21\xf8\x7c\xfd\xb2\xfc\x68\xb6\xa4\x48" },
++		{ 16, "\x90\xcb\x80\x91\x3e\xbb\x69\x6e\x08\x63\x81\xb5\xec\x42\x7b\x1f" },
++		{ 8, "\x09\x00\x26\x89\xdf\xd6\xb7\x12" },
++		{ 16, "\x12\xf5\xf2\x8c\x45\x71\x68\xa9\x70\x2d\x9f\xe2\x74\xcc\x01\x00" },
++		{ 16, "\xaf\xca\xd7\x13\x68\xa1\xf1\xc9\x6b\x86\x96\xfc\x77\x57\x01\x00" },
++		{ 16, "\x4c\x53\x42\x7b\x6d\x46\x5d\x1b\x33\x7b\xb7\x55\xa3\x7a\x7f\xef" },
++		{ 16, "\xb4\xf0\x1c\xa9\x51\xe9\xda\x8d\x0b\xaf\xbb\xd3\x4a\xd3\x04\x4e" },
++		};
++		int j;
+ 
++		for (j = 0; j < countof(forti_vids); j++)
++		{
++			DBG2(DBG_IKE, "sending FortiClient vendor ID %d/%d", j + 1,
++				 (int)countof(forti_vids));
++			vid_payload = vendor_id_payload_create_data(PLV1_VENDOR_ID,
++				chunk_clone(chunk_create(forti_vids[j].id, forti_vids[j].len)));
++			message->add_payload(message, &vid_payload->payload_interface);
++		}
++		return;
++	}
++
+ 	strongswan = lib->settings->get_bool(lib->settings,
+ 										 "%s.send_vendor_id", FALSE, lib->ns);
+ 	cisco_unity = lib->settings->get_bool(lib->settings,
